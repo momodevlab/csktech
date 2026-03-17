@@ -1,0 +1,77 @@
+name: GovContract Daily Run
+
+on:
+  # Runs every day at 13:00 UTC = 7:00 AM CST
+  schedule:
+    - cron: "0 13 * * *"
+
+  # Manual trigger with optional test-mode flag
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "Run in test mode (no real API calls)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  run-govcontract-bot:
+    name: Run GovContract Bot
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      # ── 1. Checkout repo ─────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── 2. Set up Python ──────────────────────────────────────────────────
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      # ── 3. Install dependencies ───────────────────────────────────────────
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      # ── 4. Run the bot ────────────────────────────────────────────────────
+      - name: Run govcontract_bot.py
+        env:
+          SAM_API_KEY:        ${{ secrets.SAM_API_KEY }}
+          ANTHROPIC_API_KEY:  ${{ secrets.ANTHROPIC_API_KEY }}
+          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
+          SLACK_BOT_TOKEN:    ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID:   ${{ secrets.SLACK_CHANNEL_ID }}
+        run: |
+          if [ "${{ github.event.inputs.test_mode }}" = "true" ]; then
+            echo "Running in TEST MODE"
+            python govcontract_bot.py --test
+          else
+            echo "Running in LIVE MODE"
+            python govcontract_bot.py
+          fi
+
+      # ── 5. Upload govcontracts/ folder as artifact ────────────────────────
+      - name: Upload govcontracts artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: govcontracts-${{ github.run_id }}-${{ github.run_number }}
+          path: govcontracts/
+          retention-days: 30
+          if-no-files-found: warn
+
+      # ── 6. Upload log file ────────────────────────────────────────────────
+      - name: Upload run log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: govcontract-log-${{ github.run_id }}-${{ github.run_number }}
+          path: govcontract.log
+          retention-days: 30
+          if-no-files-found: warn
