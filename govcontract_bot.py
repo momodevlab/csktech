@@ -461,6 +461,15 @@ def research_with_perplexity(contract: dict) -> str:
            - How long has the incumbent held the contract (if known)
            - Incumbent's perceived performance reputation — are they vulnerable to displacement
 
+        8. PROPOSAL SUBMISSION REQUIREMENTS
+           - What documents must be submitted with a proposal for this type of solicitation at {agency}
+           - List all required volumes, sections, attachments, and forms typically required (e.g. technical volume, price volume, past performance, SF-1449, representations & certifications, etc.)
+           - Are there page limits per section or total page limits typical of this agency and contract type
+           - What file formats does {agency} typically require for submission (PDF, Word, SAM.gov portal, email, etc.)
+           - Are there registration prerequisites before submitting (active SAM.gov registration, CAGE code, specific SBA certifications, facility clearance)
+           - What evaluation criteria and source selection methodology does {agency} typically use for NAICS {naics} contracts (LPTA, best value, tradeoff, etc.)
+           - Any known quirks or requirements unique to {agency} proposals that bidders often miss
+
         Be specific and cite sources where possible. Focus on actionable intelligence for a small business bidder.
     """).strip()
 
@@ -829,11 +838,11 @@ def build_slack_message(
     return msg
 
 
-def post_to_slack(message: str) -> bool:
-    """Post a message to the configured Slack channel."""
+def post_to_slack(message: str) -> str | None:
+    """Post a message to the configured Slack channel. Returns message ts for threading, or None on failure."""
     if not SLACK_BOT_TOKEN or not SLACK_CHANNEL_ID:
         logger.warning("Slack credentials not configured — skipping post")
-        return False
+        return None
 
     headers = {
         "Authorization": f"Bearer {SLACK_BOT_TOKEN}",
@@ -850,13 +859,83 @@ def post_to_slack(message: str) -> bool:
         data = resp.json()
         if data.get("ok"):
             logger.info("Slack message posted successfully")
-            return True
+            return data.get("ts")
         else:
             logger.error(f"Slack API error: {data.get('error', 'unknown')}")
-            return False
+            return None
     except Exception as exc:
         logger.error(f"Slack post failed: {exc}")
-        return False
+        return None
+
+
+def upload_files_to_slack(contract_dir: Path, contract_id: str, thread_ts: str = None) -> None:
+    """Upload contract_details.md, research.md, and proposal_draft.md as Slack files.
+    Uses the current Slack file upload API (getUploadURLExternal → upload → complete).
+    """
+    if not SLACK_BOT_TOKEN or not SLACK_CHANNEL_ID:
+        return
+
+    files_to_upload = [
+        ("contract_details.md", "Contract Details"),
+        ("research.md",         "Agency Research & Submission Requirements"),
+        ("proposal_draft.md",   "Proposal Draft"),
+    ]
+
+    headers = {"Authorization": f"Bearer {SLACK_BOT_TOKEN}"}
+
+    for filename, label in files_to_upload:
+        filepath = contract_dir / filename
+        if not filepath.exists():
+            logger.warning(f"File not found for Slack upload: {filepath}")
+            continue
+        try:
+            content = filepath.read_bytes()
+
+            # Step 1 — get upload URL
+            resp = requests.get(
+                "https://slack.com/api/files.getUploadURLExternal",
+                headers=headers,
+                params={
+                    "filename": f"{contract_id}_{filename}",
+                    "length":   len(content),
+                },
+                timeout=30,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if not data.get("ok"):
+                logger.error(f"  ✗ Could not get upload URL ({filename}): {data.get('error')}")
+                continue
+            upload_url = data["upload_url"]
+            file_id    = data["file_id"]
+
+            # Step 2 — upload the file content
+            up = requests.post(upload_url, data=content, timeout=60)
+            up.raise_for_status()
+
+            # Step 3 — complete the upload and share to channel
+            complete_payload = {
+                "files":      [{"id": file_id, "title": f"{contract_id} — {label}"}],
+                "channel_id": SLACK_CHANNEL_ID,
+            }
+            if thread_ts:
+                complete_payload["thread_ts"] = thread_ts
+
+            comp = requests.post(
+                "https://slack.com/api/files.completeUploadExternal",
+                headers={**headers, "Content-Type": "application/json"},
+                json=complete_payload,
+                timeout=30,
+            )
+            comp.raise_for_status()
+            cdata = comp.json()
+            if cdata.get("ok"):
+                logger.info(f"  ✓ Uploaded {filename} to Slack")
+            else:
+                logger.error(f"  ✗ Slack complete upload error ({filename}): {cdata.get('error')}")
+
+        except Exception as exc:
+            logger.error(f"  ✗ Failed to upload {filename} to Slack: {exc}")
 
 
 def post_no_results_to_slack() -> bool:
@@ -1038,6 +1117,46 @@ MOCK_RESEARCH = {
 
         ## 7. INCUMBENT RISK
         No known incumbent for this specific platform. This appears to be a new development effort, not a recompete. Low incumbent risk — no entrenched vendor to displace. However, DIA has established relationships with several small AI firms through prior OTA agreements; those firms may have an informational advantage. Recommend submitting a capability statement proactively before deadline.
+
+        ## 8. PROPOSAL SUBMISSION REQUIREMENTS
+
+        **Required Submission Documents:**
+        - **Volume I — Technical Approach** (recommended page limit: 25 pages, excluding diagrams)
+        - **Volume II — Management Plan** (recommended 10 pages)
+        - **Volume III — Past Performance** (3–5 references; PPQ forms or CPARS printouts)
+        - **Volume IV — Price/Cost Volume** (no page limit; include detailed labor hour breakdowns, ODC justifications, and fully burdened rates)
+        - **SF-1449** (Solicitation/Contract/Order for Commercial Items) — required for FAR Part 12/13 procurements
+        - **Section K — Representations and Certifications** (complete via SAM.gov or attach signed copy)
+        - **Small Business Subcontracting Plan** (if applicable; required for contracts over $750K at DoD)
+
+        **Attachments Often Required by DIA:**
+        - Facility Clearance documentation or interim clearance letter (if classified work is involved)
+        - Key Personnel resumes (2–3 pages each; include clearance status)
+        - System Security Plan outline or cybersecurity approach narrative
+        - Data Rights assertions (DFARS 252.227-7017)
+
+        **Registration Prerequisites:**
+        - Active SAM.gov registration with valid CAGE code (must not expire before award)
+        - DIA requires DUNS/UEI active in SAM.gov
+        - For classified work: facility clearance at appropriate level (Secret minimum recommended)
+
+        **Submission Format:**
+        - DIA typically requires PDF submission via beta.sam.gov or a specified contractor portal
+        - File naming convention: `[SolicitationNumber]_[OfferorName]_Vol[X].pdf`
+        - Font: Times New Roman or Arial 12pt; 1-inch margins; single-spaced
+
+        **Evaluation Criteria (Typical DIA Best Value):**
+        1. Technical Approach (most important)
+        2. Management Plan
+        3. Past Performance
+        4. Price (important but not sole determinant)
+        DIA typically uses a Best Value Tradeoff approach — a superior technical proposal can win at a higher price.
+
+        **Common Mistakes to Avoid:**
+        - Failing to address each Performance Work Statement (PWS) paragraph explicitly
+        - Generic past performance references — must show size/scope/complexity comparable to this contract
+        - Omitting security clearance plan or assuming clearance is not needed
+        - Pricing below sustainable rates — DIA scrutinizes unrealistically low bids
     """).strip(),
 
     "VA-VBA-2026-DM-00892": textwrap.dedent("""
@@ -1061,6 +1180,46 @@ MOCK_RESEARCH = {
 
         ## 7. INCUMBENT RISK
         There is no direct incumbent for this specific cloud migration project; it is a new initiative. However, the legacy system has been maintained by a large contractor (assumed to be HP Enterprise Services under a blanket maintenance agreement) who may bid on transformation work. That incumbent is a large business and cannot compete on this small business set-aside. Incumbent risk is LOW.
+
+        ## 8. PROPOSAL SUBMISSION REQUIREMENTS
+
+        **Required Submission Documents:**
+        - **Volume I — Technical Approach** (VA typically allows 20–30 pages)
+        - **Volume II — Management Plan & Staffing** (10–15 pages)
+        - **Volume III — Past Performance** (3 references minimum using VA Past Performance Questionnaire form; CPARS accepted)
+        - **Volume IV — Price/Cost** (include T&M labor categories, rates, hours per task, and ODC schedule)
+        - **SF-1449** or **SF-33** (depending on solicitation vehicle)
+        - **Section K — Representations and Certifications** (complete in SAM.gov prior to submission)
+        - **Contractor's Teaming Arrangement (CTA)** if using a teaming partner (include signed agreement)
+
+        **VA-Specific Requirements:**
+        - **VAAR (VA Acquisition Regulation) compliance** — VA has unique clauses including VAAR 852.219 (Service-Disabled Veteran-Owned Small Business requirements)
+        - If SDVOSB or VOSB set-aside: verify CVE (Center for Verification and Evaluation) certification is active in VetBiz
+        - **VA Handbook 6500 Compliance** — address cybersecurity and Privacy Act compliance in technical volume
+        - VA Privacy Impact Assessment (PIA) narrative if handling veteran PII
+
+        **Registration Prerequisites:**
+        - Active SAM.gov registration (UEI required)
+        - If SDVOSB/VOSB: active CVE certification in VetBiz.va.gov
+        - VA often requires contractor to be enrolled in VA's vendor portal (vip.vetbiz.va.gov)
+
+        **Submission Format:**
+        - VA typically accepts submissions via beta.sam.gov or email to Contracting Officer
+        - PDF format preferred; Word versions sometimes requested for technical volume
+        - Q&A period usually 5–10 days post-posting; monitor SAM.gov for amendments
+
+        **Evaluation Criteria (VA Best Value):**
+        1. Technical Approach (35%)
+        2. Past Performance (30%)
+        3. Price (25%)
+        4. Management Plan (10%)
+        VA uses Best Value Tradeoff. Past performance weight is high — ensure references closely match scope.
+
+        **Common Mistakes to Avoid:**
+        - Not addressing VA's specific cloud security requirements (FedRAMP + VA Handbook 6500)
+        - Using commercial past performance only — VA wants federal references
+        - Underestimating data migration complexity in pricing — VA data is messy; build in validation time
+        - Missing the Q&A window — VA amendments often change requirements significantly
     """).strip(),
 
     "GSA-FAS-2026-DW-00334": textwrap.dedent("""
@@ -1084,6 +1243,46 @@ MOCK_RESEARCH = {
 
         ## 7. INCUMBENT RISK
         Current BI platform (Business Objects) is maintained by a long-standing vendor relationship, believed to be SAP/Business Objects support via a GSA schedule BPA. The transition away from Business Objects represents a natural disruption point where incumbents have no advantage. Moderate incumbent risk from Deloitte which won the 2024 financial data warehouse contract and knows the GSA data environment well. As a teaming partner, Deloitte's presence would be an asset; as a competitor, a significant challenge.
+
+        ## 8. PROPOSAL SUBMISSION REQUIREMENTS
+
+        **Required Submission Documents:**
+        - **Volume I — Technical Approach** (GSA typically limits to 30–40 pages)
+        - **Volume II — Management Plan** (10–15 pages)
+        - **Volume III — Past Performance** (3–5 references; use GSA Past Performance template or CPARS)
+        - **Volume IV — Price/Cost** (detailed labor hour matrix per CLIN; GSA IT Schedule 70 rates required if on schedule)
+        - **SF-1449** (Standard procurement form)
+        - **Section K — Representations and Certifications** (via SAM.gov)
+        - **Subcontracting Plan** (required if large business prime; small business prime exempt but encouraged to show small business utilization)
+
+        **GSA-Specific Requirements:**
+        - Must hold active **GSA IT Schedule 70** (now part of MAS — Multiple Award Schedule) contract, or propose as a subcontractor to a schedule holder
+        - GSA FAS will likely require **FedRAMP authorization** for all cloud services proposed
+        - **Section 508 compliance** statement for all software and reporting tools
+        - **FITARA compliance** narrative (Federal IT Acquisition Reform Act applies to GSA)
+
+        **Registration Prerequisites:**
+        - Active SAM.gov registration with UEI
+        - Active GSA MAS (Multiple Award Schedule) contract strongly preferred — without it, CSK must partner with a schedule holder
+        - GSA Advantage! vendor profile recommended
+
+        **Submission Format:**
+        - GSA typically uses beta.sam.gov for full proposal submission
+        - File size limits often apply (50MB per volume); compress attachments
+        - Industry Day attendance recommended — GSA FAS often holds industry days for contracts this size
+
+        **Evaluation Criteria (GSA Best Value Tradeoff):**
+        1. Technical Approach (most critical at this scale)
+        2. Management Plan & Key Personnel
+        3. Past Performance (must show $5M+ comparable projects)
+        4. Price (competitive but not LPTA — quality matters)
+        GSA often uses a "technically acceptable, best value" framework for IT modernization.
+
+        **Common Mistakes to Avoid:**
+        - Bidding without a GSA Schedule — you will be disqualified at evaluation
+        - Underestimating the Business Objects migration complexity (200–400 reports)
+        - Not identifying a teaming partner for this full and open $15M competition
+        - Generic Section 508 language — GSA evaluators look for specific compliance testing plans
     """).strip(),
 }
 
@@ -1587,7 +1786,10 @@ def run_test_mode() -> None:
 
         # Post to Slack even in test mode
         logger.info(f"  Posting to Slack...")
-        post_to_slack(slack_msg)
+        contract_dir = OUTPUT_DIR / cid
+        thread_ts = post_to_slack(slack_msg)
+        logger.info(f"  Uploading files to Slack...")
+        upload_files_to_slack(contract_dir, cid, thread_ts)
         logger.info("")
 
     # Print all Slack messages
@@ -1702,7 +1904,9 @@ def run_live_mode() -> None:
         if needs_teaming(contract):
             logger.warning(f"TEAMING REQUIRED: {cid} — value {contract['value_display']} exceeds $10M")
 
-        post_to_slack(slack_msg)
+        contract_dir = OUTPUT_DIR / cid
+        thread_ts = post_to_slack(slack_msg)
+        upload_files_to_slack(contract_dir, cid, thread_ts)
         logger.info(f"Completed processing for {cid}")
 
     logger.info("Daily run complete.")
