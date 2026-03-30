@@ -283,18 +283,35 @@ def normalize_contract(raw: dict) -> dict:
         days_until_deadline = (dl_naive - now_naive).days
 
     notice_id = raw.get("noticeId", "UNKNOWN")
-    sam_link = raw.get("uiLink", f"https://sam.gov/opp/{notice_id}/view")
+    sam_link = raw.get("uiLink", f"https://sam.gov/workspace/contract/opp/{notice_id}/view")
 
-    description = (
-        raw.get("description", "")
-        or raw.get("additionalReporting", "")
-        or ""
-    )
+    # Agency: SAM.gov v2 search doesn't return organizationName — parse fullParentPathName
+    agency = raw.get("organizationName", "")
+    if not agency:
+        path = raw.get("fullParentPathName", "")
+        if path:
+            parts = [p.strip() for p in path.split(".") if p.strip()]
+            # Index 1 is typically the agency (e.g. "DEFENSE INTELLIGENCE AGENCY (DIA)")
+            # Index 0 is the department (e.g. "DEPT OF DEFENSE")
+            agency = parts[1].title() if len(parts) >= 2 else parts[0].title() if parts else "Federal Agency"
+        else:
+            agency = "Federal Agency"
+
+    # Description: SAM.gov v2 returns a URL, not the text — fetch it
+    desc_raw = raw.get("description", "") or ""
+    if desc_raw.startswith("https://api.sam.gov"):
+        try:
+            dr = requests.get(desc_raw, timeout=15)
+            description = dr.json().get("description", desc_raw) if dr.ok else desc_raw
+        except Exception:
+            description = ""
+    else:
+        description = desc_raw or raw.get("additionalReporting", "") or ""
 
     return {
         "id":                   notice_id,
         "title":                raw.get("title", "Untitled Opportunity"),
-        "agency":               raw.get("organizationName", "Unknown Agency"),
+        "agency":               agency,
         "sub_agency":           raw.get("fullParentPathName", ""),
         "naics":                str(naics).strip(),
         "ptype":                raw.get("baseType", raw.get("type", "o")),
@@ -409,6 +426,31 @@ def is_urgent(contract: dict) -> bool:
 # ---------------------------------------------------------------------------
 # Perplexity Research
 # ---------------------------------------------------------------------------
+
+def enrich_contract_value(contract: dict) -> None:
+    """Attempt to fetch estimated value from SAM.gov notice detail API (in-place update)."""
+    if contract.get("value_num"):
+        return  # already have it
+    notice_id = contract["id"]
+    try:
+        url = f"https://api.sam.gov/prod/opportunities/v2/opportunities/{notice_id}"
+        r = requests.get(url, params={"api_key": SAM_API_KEY}, timeout=15)
+        if r.ok:
+            detail = r.json()
+            for field in ("baseAndAllOptionsValue", "totalBaseAndAllOptionsValue",
+                          "estimatedTotalContractValue", "contractValue"):
+                val = detail.get(field) or (detail.get("award") or {}).get("amount")
+                if val:
+                    try:
+                        num = float(str(val).replace(",", "").replace("$", "").strip())
+                        contract["value_num"] = num
+                        contract["value_display"] = f"${num:,.0f}"
+                        return
+                    except (ValueError, TypeError):
+                        pass
+    except Exception:
+        pass
+
 
 def research_with_perplexity(contract: dict) -> str:
     """Use Perplexity sonar-pro to research the agency and contract landscape."""
@@ -1885,6 +1927,9 @@ def run_live_mode() -> None:
         cid       = contract["id"]
 
         logger.info(f"Processing {cid} [{score}/10]...")
+
+        # Try to enrich estimated value from detail endpoint
+        enrich_contract_value(contract)
 
         # Research
         research = research_with_perplexity(contract)
