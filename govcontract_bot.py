@@ -55,7 +55,7 @@ PERPLEXITY_BASE_URL  = "https://api.perplexity.ai/chat/completions"
 ANTHROPIC_BASE_URL   = "https://api.anthropic.com/v1/messages"
 SLACK_POST_URL       = "https://slack.com/api/chat.postMessage"
 
-ANTHROPIC_MODEL  = "claude-sonnet-4-20250514"
+ANTHROPIC_MODEL  = "claude-sonnet-4-6"
 PERPLEXITY_MODEL = "sonar-pro"
 
 OUTPUT_DIR = Path("govcontracts")
@@ -179,8 +179,8 @@ def _sam_get(params: dict, label: str) -> list[dict]:
     return []
 
 
-def fetch_sam_opportunities() -> list[dict]:
-    """Pull opportunities from SAM.gov posted in the last 24 hours.
+def fetch_sam_opportunities(days: int = 1) -> list[dict]:
+    """Pull opportunities from SAM.gov posted in the last `days` days.
 
     5 total API calls (4 ptypes + 1 keyword sweep), all 12 NAICS codes
     batched into one naicsCode param per call. 15s pause between calls
@@ -190,8 +190,8 @@ def fetch_sam_opportunities() -> list[dict]:
     import time
 
     now = datetime.now(timezone.utc)
-    yesterday = now - timedelta(hours=24)
-    posted_from = yesterday.strftime("%m/%d/%Y")
+    start = now - timedelta(days=days)
+    posted_from = start.strftime("%m/%d/%Y")
     posted_to   = now.strftime("%m/%d/%Y")
     naics_str   = ",".join(NAICS_CODES)
 
@@ -297,16 +297,16 @@ def normalize_contract(raw: dict) -> dict:
         else:
             agency = "Federal Agency"
 
-    # Description: SAM.gov v2 returns a URL, not the text — fetch it
+    # Description: SAM.gov v2 returns a URL, not the text.
+    # Store the URL and fetch lazily (only for qualifying contracts) to avoid
+    # 437 × 15s blocking fetches during bulk normalization.
     desc_raw = raw.get("description", "") or ""
     if desc_raw.startswith("https://api.sam.gov"):
-        try:
-            dr = requests.get(desc_raw, timeout=15)
-            description = dr.json().get("description", desc_raw) if dr.ok else desc_raw
-        except Exception:
-            description = ""
+        description = ""          # will be fetched later via fetch_contract_description()
+        description_url = desc_raw
     else:
         description = desc_raw or raw.get("additionalReporting", "") or ""
+        description_url = ""
 
     return {
         "id":                   notice_id,
@@ -323,6 +323,7 @@ def normalize_contract(raw: dict) -> dict:
         "value_num":            value_num,
         "value_display":        f"${value_num:,.0f}" if value_num else "Not disclosed",
         "description":          description,
+        "description_url":      description_url,
         "sam_link":             sam_link,
         "solicitation_number":  raw.get("solicitationNumber", ""),
         "point_of_contact":     raw.get("pointOfContact", []),
@@ -356,7 +357,11 @@ def score_contract(contract: dict) -> tuple[int, dict]:
         breakdown["notes"].append(f"NAICS {contract['naics']} not in target list")
 
     # 2. Capability Match (0–3)
-    text = (contract["title"] + " " + contract["description"]).lower()
+    # Use title + description; if description is empty/a URL, rely on title alone
+    desc = contract["description"] or ""
+    if desc.startswith("https://"):
+        desc = ""
+    text = (contract["title"] + " " + desc).lower()
     matched_caps = []
     for cap_name, cap_keywords in CAPABILITY_KEYWORDS.items():
         if any(kw.lower() in text for kw in cap_keywords):
@@ -426,6 +431,25 @@ def is_urgent(contract: dict) -> bool:
 # ---------------------------------------------------------------------------
 # Perplexity Research
 # ---------------------------------------------------------------------------
+
+def fetch_contract_description(contract: dict) -> None:
+    """Fetch the full description from SAM.gov for a qualifying contract (in-place update)."""
+    url = contract.get("description_url", "")
+    if not url or contract.get("description"):
+        return
+    try:
+        resp = requests.get(url, params={"api_key": SAM_API_KEY}, timeout=10)
+        if resp.ok:
+            data = resp.json()
+            contract["description"] = (
+                data.get("description", "")
+                or data.get("body", "")
+                or ""
+            )
+            logger.info(f"  Fetched description for {contract['id']} ({len(contract['description'])} chars)")
+    except Exception as exc:
+        logger.warning(f"  Could not fetch description for {contract['id']}: {exc}")
+
 
 def enrich_contract_value(contract: dict) -> None:
     """Attempt to fetch estimated value from SAM.gov notice detail API (in-place update)."""
@@ -665,7 +689,12 @@ def write_proposal_with_claude(contract: dict, research: str, score: int, breakd
         logger.info(f"Claude proposal written for {contract['id']}")
         return proposal
     except Exception as exc:
-        logger.error(f"Claude proposal failed for {contract['id']}: {exc}")
+        body = ""
+        try:
+            body = exc.response.text[:500] if hasattr(exc, "response") else ""
+        except Exception:
+            pass
+        logger.error(f"Claude proposal failed for {contract['id']}: {exc} {body}")
         return f"[Proposal generation failed — Anthropic error: {exc}]"
 
 
@@ -880,11 +909,37 @@ def build_slack_message(
     return msg
 
 
+def _slack_join_channel() -> None:
+    """Attempt to join the Slack channel (fixes 'not_in_channel' for public channels)."""
+    headers = {
+        "Authorization": f"Bearer {SLACK_BOT_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = requests.post(
+            "https://slack.com/api/conversations.join",
+            headers=headers,
+            json={"channel": SLACK_CHANNEL_ID},
+            timeout=15,
+        )
+        data = resp.json()
+        if data.get("ok"):
+            logger.info(f"Bot joined Slack channel {SLACK_CHANNEL_ID}")
+        elif data.get("error") in ("already_in_channel", "method_not_supported_for_channel_type"):
+            pass  # already joined or private channel — not an error
+        else:
+            logger.warning(f"Could not join Slack channel: {data.get('error')} — bot may need to be manually invited")
+    except Exception as exc:
+        logger.warning(f"Slack channel join attempt failed: {exc}")
+
+
 def post_to_slack(message: str) -> str | None:
     """Post a message to the configured Slack channel. Returns message ts for threading, or None on failure."""
     if not SLACK_BOT_TOKEN or not SLACK_CHANNEL_ID:
         logger.warning("Slack credentials not configured — skipping post")
         return None
+
+    _slack_join_channel()
 
     headers = {
         "Authorization": f"Bearer {SLACK_BOT_TOKEN}",
@@ -1001,7 +1056,7 @@ def generate_summary_and_reasons(contract: dict, breakdown: dict) -> tuple[str, 
     naics_d = NAICS_DESCRIPTIONS.get(contract["naics"], contract["naics"])
     caps    = breakdown.get("matched_caps", [])
     val     = contract["value_display"]
-    sa      = contract.get("set_aside", "Full & Open")
+    sa      = contract.get("set_aside") or "Full & Open"
 
     summary = (
         f"{agency} seeks a contractor to deliver {title.lower()}. "
@@ -1882,15 +1937,16 @@ def run_test_mode() -> None:
 # Live Mode
 # ---------------------------------------------------------------------------
 
-def run_live_mode() -> None:
+def run_live_mode(days: int = 1) -> None:
     """Full live run — calls SAM.gov, Perplexity, Claude, and Slack."""
     logger.info("=" * 70)
     logger.info("CSK TECH SOLUTIONS — GOVCONTRACT BOT (LIVE MODE)")
     logger.info(f"Run started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S UTC')}")
+    logger.info(f"Date window: last {days} day(s)")
     logger.info("=" * 70)
 
     # 1. Fetch opportunities
-    raw_opps = fetch_sam_opportunities()
+    raw_opps = fetch_sam_opportunities(days=days)
     if not raw_opps:
         logger.info("No opportunities fetched from SAM.gov. Posting no-results message.")
         post_no_results_to_slack()
@@ -1898,19 +1954,50 @@ def run_live_mode() -> None:
 
     contracts = [normalize_contract(raw) for raw in raw_opps]
 
-    # 2. Score and filter
+    # 2. Score and filter — two passes
+    # Pass 1: fast title-only scoring
+    import time
     qualifying = []
+    near_miss = []  # NAICS-matched, scored 4–5, have a fetchable description URL
+
     for contract in contracts:
         score, breakdown = score_contract(contract)
-        logger.info(
-            f"Scored {contract['id'][:30]} → {score}/10 | "
-            f"NAICS:{breakdown['naics_match']} Cap:{breakdown['capability_match']} "
-            f"Val:{breakdown['contract_value']} SA:{breakdown['set_aside']}"
-        )
         if score >= 6:
             contract["_score"] = score
             contract["_breakdown"] = breakdown
             qualifying.append(contract)
+        elif (
+            score >= 4
+            and breakdown["naics_match"] > 0
+            and not contract["description"]
+            and contract.get("description_url")
+        ):
+            # Borderline NAICS match — worth fetching description to re-score
+            contract["_score_pass1"] = score
+            contract["_breakdown_pass1"] = breakdown
+            near_miss.append(contract)
+
+    logger.info(
+        f"Pass 1 → qualifying: {len(qualifying)}, near-miss (will fetch desc): {len(near_miss)}, "
+        f"total evaluated: {len(contracts)}"
+    )
+
+    # Pass 2: fetch descriptions for near-miss contracts and re-score (cap at 60)
+    if near_miss:
+        logger.info(f"Fetching descriptions for up to {min(len(near_miss), 60)} near-miss contracts...")
+        for contract in near_miss[:60]:
+            fetch_contract_description(contract)
+            time.sleep(2)  # stay well under SAM.gov rate limit
+            score, breakdown = score_contract(contract)
+            logger.info(
+                f"  Re-scored {contract['id'][:30]} → {score}/10 | "
+                f"NAICS:{breakdown['naics_match']} Cap:{breakdown['capability_match']} "
+                f"Val:{breakdown['contract_value']} SA:{breakdown['set_aside']}"
+            )
+            if score >= 6:
+                contract["_score"] = score
+                contract["_breakdown"] = breakdown
+                qualifying.append(contract)
 
     logger.info(
         f"Qualifying (score ≥ 6): {len(qualifying)} of {len(contracts)} opportunities"
@@ -1927,6 +2014,9 @@ def run_live_mode() -> None:
         cid       = contract["id"]
 
         logger.info(f"Processing {cid} [{score}/10]...")
+
+        # Fetch full description (deferred from bulk normalization)
+        fetch_contract_description(contract)
 
         # Try to enrich estimated value from detail endpoint
         enrich_contract_value(contract)
@@ -1970,6 +2060,12 @@ def main() -> None:
         action="store_true",
         help="Run in test mode using 3 mock contracts (no real API calls)",
     )
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=1,
+        help="Number of days back to search SAM.gov (default: 1). Use 7 for a catch-up run.",
+    )
     args = parser.parse_args()
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -1977,7 +2073,7 @@ def main() -> None:
     if args.test:
         run_test_mode()
     else:
-        run_live_mode()
+        run_live_mode(days=args.days)
 
 
 if __name__ == "__main__":
